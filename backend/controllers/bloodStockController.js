@@ -20,9 +20,9 @@ export const calculateDistanceKm = (lat1, lon1, lat2, lon2) => {
   const a =
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
     Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
+    Math.cos((lat2 * Math.PI) / 180) *
+    Math.sin(dLon / 2) *
+    Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return R * c;
 };
@@ -184,7 +184,7 @@ export const getHospitalStock = async (req, res) => {
           record.units350 = 0;
           record.units450 = 0;
           record.units500 = 0;
-          await record.save().catch(() => {});
+          await record.save().catch(() => { });
         } else {
           // Proportionate distribution for existing baseline stock: ~65% 350 mL, ~25% 450 mL, ~10% 500 mL
           const total = record.units;
@@ -194,7 +194,7 @@ export const getHospitalStock = async (req, res) => {
           record.units350 = p350;
           record.units450 = p450;
           record.units500 = p500;
-          await record.save().catch(() => {});
+          await record.save().catch(() => { });
         }
       }
     }
@@ -649,11 +649,10 @@ export const sendEmergencyRequest = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: `Emergency request successfully sent to ${eligibleDonors.length} eligible donor(s)!${
-        ineligibleDonors.length > 0
-          ? ` (${ineligibleDonors.length} donor(s) were excluded because they donated within the last 90 days).`
-          : ''
-      }`,
+      message: `Emergency request successfully sent to ${eligibleDonors.length} eligible donor(s)!${ineligibleDonors.length > 0
+        ? ` (${ineligibleDonors.length} donor(s) were excluded because they donated within the last 90 days).`
+        : ''
+        }`,
       sentCount: eligibleDonors.length,
       ineligibleCount: ineligibleDonors.length,
       ineligibleDonors,
@@ -1059,11 +1058,9 @@ export const respondToEmergencyRequest = async (req, res) => {
           type: 'EMERGENCY_REQUEST',
           severity: 'critical',
           title: `🚨 Donor Accepted Emergency: ${donorName}`,
-          message: `${donorName} (${emergencyReq.bloodGroup}, Ph: ${
-            donorPhone || 'N/A'
-          }) has ACCEPTED your emergency blood dispatch for ${emergencyReq.bloodGroup} at ${
-            emergencyReq.hospitalName
-          } and is reporting to donate.`,
+          message: `${donorName} (${emergencyReq.bloodGroup}, Ph: ${donorPhone || 'N/A'
+            }) has ACCEPTED your emergency blood dispatch for ${emergencyReq.bloodGroup} at ${emergencyReq.hospitalName
+            } and is reporting to donate.`,
           details: {
             emergencyRequestId: emergencyReq._id,
             donorId: donor?._id,
@@ -1326,3 +1323,261 @@ export const getEmergencyDonationReceipt = async (req, res) => {
 };
 
 
+
+/**
+ * @desc Core Service: Check blood stock for 350mL, 450mL, 500mL bags < 5 units,
+ *       and send notification request to users with matching blood group
+ *       who have not donated blood in the last 90 days.
+ *       Executes automatically every 5 minutes in background and on demand.
+ * @param {string|null} [specificHospitalName] - Optional hospital filter
+ * @param {Object} [options]
+ * @param {boolean} [options.forceNotify=false] - Bypass recent deduplication (used by "Run Check Now")
+ * @returns {Promise<Object>}
+ */
+export const checkLowStockAndNotifyDonors = async (specificHospitalName = null, options = {}) => {
+  const { forceNotify = false } = options;
+  try {
+    const now = new Date();
+    const stockQuery = specificHospitalName
+      ? { hospitalName: { $regex: new RegExp(`^${specificHospitalName.trim()}$`, 'i') } }
+      : {};
+
+    const stocks = await BloodStock.find(stockQuery);
+    if (!stocks || stocks.length === 0) {
+      return {
+        success: true,
+        checkedAt: now,
+        lowStockAlertsCount: 0,
+        lowStockAlerts: [],
+        notificationsSent: 0,
+        notifiedDonors: [],
+        message: 'No blood stock inventory found to evaluate.',
+      };
+    }
+
+    // 1. Identify low stock blood groups where units350 < 5 || units450 < 5 || units500 < 5
+    const lowStockAlerts = [];
+    for (const item of stocks) {
+      const u350 = Number(item.units350) || 0;
+      const u450 = Number(item.units450) || 0;
+      const u500 = Number(item.units500) || 0;
+
+      const isLow350 = u350 < 5;
+      const isLow450 = u450 < 5;
+      const isLow500 = u500 < 5;
+
+      if (isLow350 || isLow450 || isLow500) {
+        const lowDeficits = [];
+        if (isLow350) lowDeficits.push(`350 mL (${u350} unit${u350 === 1 ? '' : 's'})`);
+        if (isLow450) lowDeficits.push(`450 mL (${u450} unit${u450 === 1 ? '' : 's'})`);
+        if (isLow500) lowDeficits.push(`500 mL (${u500} unit${u500 === 1 ? '' : 's'})`);
+
+        lowStockAlerts.push({
+          hospitalName: item.hospitalName,
+          bloodGroup: item.bloodGroup,
+          units350: u350,
+          units450: u450,
+          units500: u500,
+          totalUnits: (item.units !== undefined && item.units !== null) ? item.units : (u350 + u450 + u500),
+          lowDeficits,
+        });
+      }
+    }
+
+    if (lowStockAlerts.length === 0) {
+      return {
+        success: true,
+        checkedAt: now,
+        lowStockAlertsCount: 0,
+        lowStockAlerts: [],
+        notificationsSent: 0,
+        notifiedDonors: [],
+        message: 'All blood stock capacity levels (350 mL, 450 mL, 500 mL) are sufficient (>= 5 units). No low stock alerts.',
+      };
+    }
+
+    // 2. Fetch all donors who have their availability on and have a specified bloodGroup
+    const allDonors = await Donor.find({
+      isAvailable: { $ne: false },
+      bloodGroup: { $exists: true, $ne: '' },
+    });
+
+    // Pre-fetch latest donation records for all donors to ensure accurate 90-day check
+    const allRecords = await DonationRecord.find({}).sort({ donationDate: -1 });
+    const latestRecordByDonor = new Map();
+    for (const rec of allRecords) {
+      const dId = rec.donorId?.toString();
+      if (dId && !latestRecordByDonor.has(dId)) {
+        latestRecordByDonor.set(dId, new Date(rec.donationDate || rec.createdAt));
+      }
+    }
+
+    // Short deduplication window (4 minutes) for automated checks so every 5-minute cycle
+    // can re-notify eligible donors if stock stays < 5, while preventing double-sends from
+    // overlapping server cron + frontend mount calls. Manual "Run Check Now" (forceNotify=true)
+    // bypasses deduplication completely so it always notifies again immediately.
+    const AUTO_DEDUPE_WINDOW_MS = 4 * 60 * 1000;
+    const cooldownCutoff = new Date(now.getTime() - AUTO_DEDUPE_WINDOW_MS);
+
+    let recentNotifSet = new Set();
+    if (!forceNotify) {
+      const recentNotifications = await Notification.find({
+        type: { $in: ['EMERGENCY_REQUEST', 'LOW_STOCK_ALERT'] },
+        createdAt: { $gte: cooldownCutoff },
+      });
+      recentNotifSet = new Set(
+        recentNotifications.map(
+          (n) => `${n.recipientId?.toString()}_${n.details?.requiredBloodGroup}_${n.details?.hospitalName}`
+        )
+      );
+    }
+
+    // Cache hospital contact details
+    const allAdmins = await Admin.find({});
+    const hospitalContactCache = new Map();
+    for (const admin of allAdmins) {
+      if (admin.hospitalName) {
+        hospitalContactCache.set(admin.hospitalName.toLowerCase(), {
+          phone: admin.phone || '',
+          location: admin.address || admin.locationName || admin.city || '',
+        });
+      }
+      if (admin.hospitals && Array.isArray(admin.hospitals)) {
+        for (const h of admin.hospitals) {
+          if (h.hospitalName) {
+            hospitalContactCache.set(h.hospitalName.toLowerCase(), {
+              phone: h.phone || admin.phone || '',
+              location: h.address || h.locationName || h.city || admin.address || '',
+            });
+          }
+        }
+      }
+    }
+
+    let totalNotificationsSent = 0;
+    let ineligibleCooldownCount = 0;
+    let dedupeSkippedCount = 0;
+    const notifiedDonorsSummary = [];
+    const notificationsToCreate = [];
+
+    // 3. For each low stock alert, find eligible donors who haven't donated in the last 90 days
+    for (const alert of lowStockAlerts) {
+      const matchingDonors = allDonors.filter(
+        (d) => d.bloodGroup && d.bloodGroup.trim() === alert.bloodGroup.trim()
+      );
+
+      const contactInfo = hospitalContactCache.get(alert.hospitalName.toLowerCase()) || {
+        phone: '',
+        location: '',
+      };
+
+      for (const donor of matchingDonors) {
+        const donorIdStr = donor._id.toString();
+
+        // 90-day cooldown check: User must NOT have donated within the last 90 days
+        const recDate = latestRecordByDonor.get(donorIdStr);
+        const profileDate = donor.lastDonationDate ? new Date(donor.lastDonationDate) : null;
+        let effectiveLastDonation = null;
+        if (recDate && profileDate) {
+          effectiveLastDonation = recDate > profileDate ? recDate : profileDate;
+        } else {
+          effectiveLastDonation = recDate || profileDate || null;
+        }
+
+        if (effectiveLastDonation && !isNaN(effectiveLastDonation.getTime())) {
+          const diffDays = Math.floor((now.getTime() - effectiveLastDonation.getTime()) / (1000 * 60 * 60 * 24));
+          if (diffDays < 90) {
+            ineligibleCooldownCount++;
+            continue; // Strict: Skip donor because they donated within 90 days
+          }
+        }
+
+        // Deduplication check: Skip only during automated checks if already notified within the last 4 minutes
+        const dedupeKey = `${donorIdStr}_${alert.bloodGroup}_${alert.hospitalName}`;
+        if (!forceNotify && recentNotifSet.has(dedupeKey)) {
+          dedupeSkippedCount++;
+          continue;
+        }
+
+        // Prepare donor-facing notification without exposing internal hospital stock/inventory details
+        const title = `🚨 Urgent: ${alert.bloodGroup} Blood Donation Needed (${alert.hospitalName})`;
+        const message = `${alert.hospitalName} urgently needs ${alert.bloodGroup} blood for patient care. Since you are eligible to donate (no donation in the last 90 days), your voluntary donation can save lives today. Please visit the hospital or book an appointment.`;
+
+        notificationsToCreate.push({
+          recipientId: donor._id,
+          recipientEmail: donor.email,
+          type: 'EMERGENCY_REQUEST',
+          severity: 'critical',
+          title,
+          message,
+          details: {
+            hospitalName: alert.hospitalName,
+            requiredBloodGroup: alert.bloodGroup,
+            urgency: 'HIGH',
+            contactPhone: contactInfo.phone,
+            hospitalLocation: contactInfo.location,
+            donationDate: now,
+          },
+          isRead: false,
+        });
+
+        recentNotifSet.add(dedupeKey);
+        totalNotificationsSent++;
+        notifiedDonorsSummary.push({
+          donorId: donor._id,
+          name: donor.name,
+          email: donor.email,
+          bloodGroup: donor.bloodGroup,
+          hospital: alert.hospitalName,
+          lowDeficits: alert.lowDeficits,
+        });
+      }
+    }
+
+    if (notificationsToCreate.length > 0) {
+      await Notification.insertMany(notificationsToCreate);
+    }
+
+    return {
+      success: true,
+      checkedAt: now,
+      lowStockAlertsCount: lowStockAlerts.length,
+      lowStockAlerts,
+      notificationsSent: totalNotificationsSent,
+      ineligibleCooldownCount,
+      dedupeSkippedCount,
+      notifiedDonors: notifiedDonorsSummary,
+      message: `Automated check complete: Found ${lowStockAlerts.length} blood group(s) with < 5 units in 350/450/500mL bags. Sent ${totalNotificationsSent} notification(s) to eligible donors (>90 days cooldown).`,
+    };
+  } catch (error) {
+    console.error('Error in checkLowStockAndNotifyDonors:', error);
+    return {
+      success: false,
+      error: error.message || 'Server error checking low stock and notifying donors.',
+    };
+  }
+};
+
+/**
+ * @desc HTTP Controller: Manually or periodically trigger 5-minute low stock check
+ * @route POST /api/hospital/check-low-stock-auto or GET /api/hospital/check-low-stock-auto
+ * @access Hospital / Admin / Public
+ */
+export const checkLowStockAutoHandler = async (req, res) => {
+  try {
+    const hospitalName = req.query?.hospitalName || req.body?.hospitalName || null;
+    const forceNotify =
+      req.query?.force === 'true' ||
+      req.query?.force === true ||
+      req.body?.force === true ||
+      req.body?.force === 'true';
+    const result = await checkLowStockAndNotifyDonors(hospitalName, { forceNotify });
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error('checkLowStockAutoHandler Error:', error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || 'Failed to execute low stock auto check.',
+    });
+  }
+};

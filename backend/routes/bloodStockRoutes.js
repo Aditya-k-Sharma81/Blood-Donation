@@ -12,6 +12,7 @@ import {
   getHospitalEmergencyRequests,
   collectEmergencyBlood,
   getEmergencyDonationReceipt,
+  checkLowStockAutoHandler,
 } from '../controllers/bloodStockController.js';
 import { getAdminBloodStock } from '../controllers/adminBloodStockController.js';
 
@@ -52,6 +53,13 @@ router.post('/donor/emergency-requests/:id/respond', respondToEmergencyRequest);
 router.get('/hospital/emergency-requests', getHospitalEmergencyRequests);
 router.post('/hospital/emergency-requests/:id/collect', collectEmergencyBlood);
 router.get('/emergency-donations/receipt/:receiptNumber', getEmergencyDonationReceipt);
+
+
+// Automated 5-Minute Low Stock Check & Donor Notification Routes
+router.get('/hospital/check-low-stock-auto', checkLowStockAutoHandler);
+router.post('/hospital/check-low-stock-auto', checkLowStockAutoHandler);
+router.get('/stock/check-low-stock-auto', checkLowStockAutoHandler);
+router.post('/stock/check-low-stock-auto', checkLowStockAutoHandler);
 
 export default router;
 

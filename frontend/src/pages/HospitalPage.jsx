@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Droplets,
@@ -72,6 +72,100 @@ export default function HospitalPage({ user, onLogout }) {
   const [editUnits500, setEditUnits500] = useState(0);
   const [editReason, setEditReason] = useState('Donation Intake');
   const [savingEdit, setSavingEdit] = useState(false);
+
+  // 5-Minute Automated Low Stock (< 5 units in 350/450/500mL) & 90-day Cooldown Donor Dispatch State
+  const [autoCheckLoading, setAutoCheckLoading] = useState(false);
+  const [lastAutoCheckTime, setLastAutoCheckTime] = useState(null);
+  const [autoCheckCountdown, setAutoCheckCountdown] = useState(300); // 300 seconds = 5 minutes
+  const [autoCheckReport, setAutoCheckReport] = useState(null);
+  const autoIntervalRef = useRef(null);
+
+  const runLowStockAutoCheck = useCallback(async (isManual = false) => {
+    try {
+      setAutoCheckLoading(true);
+      const query = new URLSearchParams({
+        hospitalName,
+        ...(isManual ? { force: 'true' } : {}),
+      });
+      const res = await fetch(
+        `/api/hospital/check-low-stock-auto?${query.toString()}`
+      );
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setLastAutoCheckTime(new Date());
+        setAutoCheckCountdown(300); // Reset 5-minute countdown
+        setAutoCheckReport(data);
+
+        if (isManual) {
+          // Restart the 5-minute auto-check timer so countdown and cycle stay in sync
+          if (autoIntervalRef.current) {
+            clearInterval(autoIntervalRef.current);
+          }
+          autoIntervalRef.current = setInterval(() => {
+            runLowStockAutoCheck(false);
+          }, 5 * 60 * 1000);
+
+          if (data.lowStockAlertsCount > 0) {
+            Swal.fire({
+              icon: 'warning',
+              title: 'Low Stock Detected!',
+              html: `
+                <div class="text-left text-xs space-y-2">
+                  <p><strong>${data.lowStockAlertsCount} Blood Group(s)</strong> have bags below 5 units (350/450/500 mL).</p>
+                  <p class="text-emerald-700 font-bold">✓ Dispatched requests to ${data.notificationsSent} eligible donor(s) (who haven't donated in the last 90 days).</p>
+                  ${data.ineligibleCooldownCount > 0 ? `<p class="text-slate-500">• ${data.ineligibleCooldownCount} donor(s) were skipped due to active 90-day cooldown.</p>` : ''}
+                </div>
+              `,
+              confirmButtonColor: '#e11d48',
+            });
+          } else {
+            Swal.fire({
+              icon: 'success',
+              title: 'Stock Capacity Healthy',
+              text: 'All blood groups have 5 or more units in 350mL, 450mL, and 500mL capacity bags. No donor alerts needed.',
+              confirmButtonColor: '#10b981',
+            });
+          }
+        }
+      }
+    } catch (err) {
+      console.error('Auto stock check error:', err);
+    } finally {
+      setAutoCheckLoading(false);
+    }
+  }, [hospitalName]);
+
+  // Run auto-check on mount and every 5 minutes (300,000 ms)
+  useEffect(() => {
+    runLowStockAutoCheck(false);
+    if (autoIntervalRef.current) {
+      clearInterval(autoIntervalRef.current);
+    }
+    autoIntervalRef.current = setInterval(() => {
+      runLowStockAutoCheck(false);
+    }, 5 * 60 * 1000);
+
+    return () => {
+      if (autoIntervalRef.current) {
+        clearInterval(autoIntervalRef.current);
+      }
+    };
+  }, [runLowStockAutoCheck]);
+
+  // 1-second countdown timer for next check display
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setAutoCheckCountdown((prev) => (prev > 0 ? prev - 1 : 300));
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, []);
+
+  const formatCountdown = (seconds) => {
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    return `${m}:${s < 10 ? '0' : ''}${s}`;
+  };
 
 
 
@@ -269,7 +363,7 @@ export default function HospitalPage({ user, onLogout }) {
   return (
     <div className="w-full max-w-6xl mx-auto my-6 px-4 space-y-6">
 
-          {/* Critical Shortage Warning Banner (If Any) */}
+      {/* Critical Shortage Warning Banner (If Any) */}
       {criticalGroups.length > 0 && (
         <div className="p-4 bg-red-50 border border-red-200 rounded-2xl flex items-start justify-between gap-3 shadow-xs">
           <div className="flex items-start gap-3">
@@ -300,6 +394,83 @@ export default function HospitalPage({ user, onLogout }) {
           </div>
         </div>
       )}
+
+      {/* 5-Minute Automated Low Stock (< 5 units in 350, 450, 500mL) & 90-Day Cooldown Donor Dispatch Card */}
+      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 border border-indigo-700/50 rounded-3xl p-5 sm:p-6 text-white shadow-xl relative overflow-hidden">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+                <span>Auto-Check Active (Every 5 Mins)</span>
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11px] font-mono text-indigo-200 bg-white/10 px-2.5 py-0.5 rounded-lg border border-white/10">
+                <Clock size={12} className="text-indigo-400" />
+                <span>Next cycle in: <strong className="text-white font-bold">{formatCountdown(autoCheckCountdown)}</strong></span>
+              </span>
+            </div>
+
+            <h3 className="text-base sm:text-lg font-black tracking-tight text-white flex items-center gap-2">
+              <HeartPulse className="text-rose-500 shrink-0" size={20} />
+              <span>Automated 5-Min Low Stock &amp; Donor Dispatch Monitor</span>
+            </h3>
+
+            <p className="text-xs text-indigo-200/90 max-w-2xl leading-relaxed">
+              Continuously inspects <strong>350 mL, 450 mL, and 500 mL</strong> stock. If any capacity falls below <strong>5 units</strong>, automated requests are instantly dispatched to voluntary donors who <strong>have not donated blood in the last 90 days</strong>.
+            </p>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+            <button
+              onClick={() => runLowStockAutoCheck(true)}
+              disabled={autoCheckLoading}
+              className="px-4 py-2.5 bg-gradient-to-r from-rose-600 to-red-600 hover:from-rose-500 hover:to-red-500 text-white rounded-xl text-xs font-bold transition-all shadow-md cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
+            >
+              <RefreshCw size={14} className={autoCheckLoading ? 'animate-spin' : ''} />
+              <span>{autoCheckLoading ? 'Evaluating Stock...' : 'Run Check Now'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Live Auto-Check Results Ribbon */}
+        {autoCheckReport && (
+          <div className="mt-4 pt-3.5 border-t border-indigo-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-indigo-300 font-medium">
+                Last Evaluated: <strong className="text-white">{lastAutoCheckTime ? lastAutoCheckTime.toLocaleTimeString() : 'Just now'}</strong>
+              </span>
+              <span className="text-indigo-500">•</span>
+              {autoCheckReport.lowStockAlertsCount > 0 ? (
+                <span className="text-amber-300 font-bold bg-amber-500/20 px-2 py-0.5 rounded-md border border-amber-500/30">
+                  ⚠️ {autoCheckReport.lowStockAlertsCount} Deficit Group(s) (&lt; 5 units)
+                </span>
+              ) : (
+                <span className="text-emerald-300 font-bold bg-emerald-500/20 px-2 py-0.5 rounded-md border border-emerald-500/30">
+                  ✓ All 8 Groups Sufficient (&ge; 5 units)
+                </span>
+              )}
+              {autoCheckReport.notificationsSent > 0 && (
+                <span className="text-rose-300 font-bold bg-rose-500/20 px-2 py-0.5 rounded-md border border-rose-500/30">
+                  ✉️ {autoCheckReport.notificationsSent} Donor Alert(s) Dispatched
+                </span>
+              )}
+            </div>
+
+            {autoCheckReport.lowStockAlerts && autoCheckReport.lowStockAlerts.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {autoCheckReport.lowStockAlerts.map((alt) => (
+                  <span
+                    key={alt.bloodGroup}
+                    className="text-[10px] font-bold bg-red-950/80 text-rose-300 border border-red-700/60 px-2 py-0.5 rounded-md"
+                  >
+                    🩸 {alt.bloodGroup}: {alt.lowDeficits.join(', ')}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Metric Summary Cards (Standard Clinical Colors: Neutral, Green, Amber, Red) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
